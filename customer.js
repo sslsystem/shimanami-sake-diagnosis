@@ -1,5 +1,6 @@
 "use strict";
-const PUBLIC_ID=new URLSearchParams(location.search).get('q')||'';
+const params=new URLSearchParams(location.search);
+const PUBLIC_ID=params.get('q')||'';
 const EXEC_URL=globalThis.SAKE_DIAGNOSIS_EXEC_URL||'';
 let BOOT={ok:false,error:'SERVER'}, D=null, loading=true;
 const T={
@@ -15,17 +16,27 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const txt=o=>o?(o[S.lang]||o.ja||''):'';
 function uuid(){if(crypto.randomUUID)return crypto.randomUUID();const b=crypto.getRandomValues(new Uint8Array(16));b[6]=b[6]&15|64;b[8]=b[8]&63|128;const h=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);}
 function persist(){try{store.setItem(KEY,JSON.stringify({pending:S.pending,result:S.result,at:Date.now()}));}catch(e){}}
-function restore(){try{const v=JSON.parse(store.getItem(KEY)||'null');if(!v||Date.now()-v.at>6*3600000)return;if(v.pending&&v.pending.p&&v.pending.p.form_version===D.form_version){S.pending=v.pending;S.view='sending';}else if(v.result){S.result=v.result;S.view='result';}}catch(e){}}
-function viaFetch(action,p){const ctl=window.AbortController?new AbortController():null,timer=setTimeout(()=>ctl&&ctl.abort(),25000);
+function confirmed(safety){return safety?.age20===true&&safety.no_driving===true;}
+function validForm(data){
+ return data?.public_id===PUBLIC_ID&&typeof data.form_version==='string'&&data.survey&&
+  Array.isArray(data.translated)&&Array.isArray(data.questions)&&data.questions.length>0&&
+  data.questions.every(q=>typeof q?.id==='string'&&Array.isArray(q.options)&&q.options.length>0&&
+   q.options.every(o=>typeof o?.id==='string'||Number.isInteger(o?.id)));
+}
+function saved(data){
+ return data?.saved===true&&data.is_test!==true&&typeof data.receipt==='string'&&data.receipt.length>0&&
+  Array.isArray(data.recommendations)&&data.recommendations.every(r=>r&&typeof r==='object'&&(!r.pairings||Array.isArray(r.pairings)));
+}
+function restore(){try{const v=JSON.parse(store.getItem(KEY)||'null');if(!v||Date.now()-v.at>6*3600000)return;if(!v.pending?.p?.preview_token&&confirmed(v.pending?.p?.safety)&&v.pending.p.public_id===PUBLIC_ID&&v.pending.p.form_version===D.form_version){S.pending=v.pending;S.view='sending';}else if(saved(v.result)){S.result=v.result;S.view='result';}}catch(e){}}
+function call(action,p){const ctl=window.AbortController?new AbortController():null,timer=setTimeout(()=>ctl&&ctl.abort(),25000);
  return fetch(EXEC_URL,{method:'POST',credentials:'omit',redirect:'follow',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({channel:'public',action,p}),signal:ctl&&ctl.signal}).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).finally(()=>clearTimeout(timer));}
-async function call(action,p){return viaFetch(action,p);}
 async function send(){
  if(S.sending)return;S.sending=true;S.error=null;render();
  for(let attempt=0;attempt<3;attempt++){
   try{const r=await call('diagnose',S.pending.p);
-   if(r?.ok===true&&r.data?.saved===true&&Array.isArray(r.data.recommendations)){S.result=r.data;S.pending=null;S.view='result';S.sending=false;persist();render();window.scrollTo(0,0);return;}
+   if(r?.ok===true&&saved(r.data)){S.result=r.data;S.pending=null;S.view='result';S.sending=false;persist();render();window.scrollTo(0,0);return;}
    const code=r&&r.error||'SERVER';if(code==='BUSY'&&attempt<2){await new Promise(z=>setTimeout(z,1500*(attempt+1)));continue;}
-   S.error={code,trace:r&&r.trace_id};if(['CONFIG_CHANGED','REQUEST_CONFLICT','QR_INVALID','NO_PRODUCTS'].includes(code)){S.pending=null;persist();}break;
+   S.error={code,trace:r&&r.trace_id};if(['CONFIG_CHANGED','REQUEST_CONFLICT','QR_INVALID','NO_PRODUCTS','SAFETY_REQUIRED'].includes(code)){S.pending=null;persist();}break;
   }catch(e){if(attempt<2){await new Promise(z=>setTimeout(z,1500*(attempt+1)));continue;}S.error={code:'NETWORK'};}
  }
  S.sending=false;render();
@@ -34,24 +45,24 @@ function header(){document.documentElement.lang=S.lang==='zh'?'zh-CN':S.lang;doc
 function render(){
  header();const app=document.getElementById('app');
  if(loading){const labels={ja:'読み込み中…',ko:'불러오는 중…',en:'Loading…',zh:'正在加载…'};app.innerHTML=`<p class="status wait">${esc(labels[S.lang]||labels.ja)}</p>`;return;}
- if(!D){app.innerHTML=`<div class="card"><h1>SHIMANAMI SAKE</h1><p>${esc(BOOT.error==='NETWORK'?t('offline'):errText(BOOT.error))}</p>${BOOT.trace_id?`<p class="muted">ID: ${esc(BOOT.trace_id)}</p>`:''}</div>`;return;}
- const banner='';const trans=D.translated.includes(S.lang)?'':`<p class="muted">${esc(t('translated'))}</p>`;
+ if(!D){app.innerHTML=`<div class="card"><h1>SHIMANAMI SAKE</h1><p>${esc(BOOT.error==='NETWORK'?t('offline'):errText(BOOT.error))}</p>${BOOT.trace_id?`<p class="muted">ID: ${esc(BOOT.trace_id)}</p>`:''}${BOOT.error==='NETWORK'?`<button class="primary" data-a="reload">${esc(t('reload'))}</button>`:''}</div>`;return;}
+ const trans=D.translated.includes(S.lang)?'':`<p class="muted">${esc(t('translated'))}</p>`;
  if(S.view==='intro'){
   const blocked=D.unavailable==='NO_PRODUCTS';
-  app.innerHTML=`${banner}<h1>${esc(t('title'))}</h1><p>${esc(t('lead'))}</p>${D.survey.name?`<p class="muted">${esc(D.survey.name)}</p>`:''}${trans}
+  app.innerHTML=`<h1>${esc(t('title'))}</h1><p>${esc(t('lead'))}</p>${D.survey.name?`<p class="muted">${esc(D.survey.name)}</p>`:''}${trans}
   <div class="card safety"><h2>${esc(t('safetyTitle'))}</h2><p><strong>${esc(t('safety'))}</strong></p>
   <label class="check"><input type="checkbox" id="age" ${S.safety.age20?'checked':''}><span>${esc(t('age'))}</span></label>
   <label class="check"><input type="checkbox" id="drive" ${S.safety.no_driving?'checked':''}><span>${esc(t('driving'))}</span></label></div>
   <p class="muted">${esc(t('privacy'))}</p>${blocked?`<p class="status err">${esc(errText('NO_PRODUCTS'))}</p>`:''}
-  <button class="primary" data-a="start" ${blocked||!(S.safety.age20&&S.safety.no_driving)?'disabled':''}>${esc(t('start'))}</button>
-  ${!(S.safety.age20&&S.safety.no_driving)?`<p class="muted">${esc(t('safetyMissing'))}</p>`:''}`;return;}
+  <button class="primary" data-a="start" ${blocked||!confirmed(S.safety)?'disabled':''}>${esc(t('start'))}</button>
+  <p id="safety-hint" class="muted" ${confirmed(S.safety)?'hidden':''}>${esc(t('safetyMissing'))}</p>`;return;}
  if(S.view==='question'){
   const q=D.questions[S.index],chosen=S.answers[q.id],n=D.questions.length,last=S.index===n-1;
-  app.innerHTML=`${banner}<div class="progress" aria-hidden="true"><i style="width:${Math.round((S.index+1)/n*100)}%"></i></div><p class="muted">${esc(t('q'))} ${S.index+1} ${esc(t('of'))} ${n}</p>
+  app.innerHTML=`<div class="progress" aria-hidden="true"><i style="width:${Math.round((S.index+1)/n*100)}%"></i></div><p class="muted">${esc(t('q'))} ${S.index+1} ${esc(t('of'))} ${n}</p>
   <h2>${esc(txt(q.text))}</h2>${q.options.map(o=>`<button class="option ${chosen===o.id?'on':''}" data-a="pick" data-v='${esc(JSON.stringify(o.id))}' aria-pressed="${chosen===o.id}">${esc(txt(o.text))}</button>`).join('')}
   <div class="row"><button data-a="back">${esc(t('back'))}</button><button class="primary" data-a="${last?'submit':'next'}" ${chosen===undefined?'disabled':''}>${esc(last?t('submit'):t('next'))}</button></div>`;return;}
  if(S.view==='sending'){
-  const err=S.error;app.innerHTML=`${banner}<div class="card">${S.sending?`<p class="status wait"><span class="spinner"></span>${esc(S.pending&&S.pending.resumed?t('resend'):t('saving'))}</p>`:''}
+  const err=S.error;app.innerHTML=`<div class="card">${S.sending?`<p class="status wait"><span class="spinner"></span>${esc(S.pending&&S.pending.resumed?t('resend'):t('saving'))}</p>`:''}
   ${err?`<p class="status err">${esc(err.code==='NETWORK'?t('offline'):errText(err.code))}${err.trace?' (ID: '+esc(err.trace)+')':''}</p>`:''}
   ${!S.sending&&S.pending?`<button class="primary" data-a="retry">${esc(t('retry'))}</button>`:''}${!S.sending&&(!S.pending||err)?`<div class="row"><button data-a="reload">${esc(t('reload'))}</button></div>`:''}</div>`;return;}
  if(S.view==='result'){
@@ -60,27 +71,34 @@ function render(){
   ${p.reason?`<div class="reason"><b>${esc(t('reason'))}</b><br>${esc(p.reason)}</div>`:''}${p.description?`<p>${esc(p.description)}</p>`:''}${p.pairings&&p.pairings.length?`<p class="muted">${esc(t('pairing'))}</p>${p.pairings.map(x=>`<span class="tag">${esc(x)}</span>`).join('')}`:''}</div>`).join(''):`<div class="card"><p>${esc(t('none'))}</p></div>`}
   <p class="muted">${esc(t('note'))}</p><p class="muted"><strong>${esc(t('safety'))}</strong></p><button data-a="again">${esc(t('again'))}</button>`;return;}
 }
-document.getElementById('app').addEventListener('change',e=>{if(e.target.id==='age')S.safety.age20=e.target.checked;if(e.target.id==='drive')S.safety.no_driving=e.target.checked;render();});
+document.getElementById('app').addEventListener('change',e=>{
+ if(e.target.id==='age')S.safety.age20=e.target.checked;
+ if(e.target.id==='drive')S.safety.no_driving=e.target.checked;
+ const start=document.querySelector('button[data-a="start"]');
+ if(start)start.disabled=D.unavailable==='NO_PRODUCTS'||!confirmed(S.safety);
+ const hint=document.getElementById('safety-hint');
+ if(hint)hint.hidden=confirmed(S.safety);
+});
 document.getElementById('lang').addEventListener('change',e=>{S.lang=e.target.value;try{store.setItem('sake.v2.lang',S.lang);}catch(x){}render();});
 document.getElementById('app').addEventListener('click',e=>{const b=e.target.closest('button[data-a]');if(!b||b.disabled)return;const a=b.dataset.a;
- if(a==='start'){S.view='question';S.index=0;render();window.scrollTo(0,0);}
+ if(a==='start'){if(!confirmed(S.safety))return;S.view='question';S.index=0;render();window.scrollTo(0,0);}
  else if(a==='pick'){S.answers[D.questions[S.index].id]=JSON.parse(b.dataset.v);render();}
  else if(a==='next'){S.index++;render();window.scrollTo(0,0);}
  else if(a==='back'){if(S.index===0)S.view='intro';else S.index--;render();}
  else if(a==='submit'){const p={public_id:PUBLIC_ID,request_id:uuid(),answers:{...S.answers},language:S.lang,safety:{...S.safety},form_version:D.form_version};S.pending={p};S.view='sending';persist();send();}
  else if(a==='retry'){send();}
- else if(a==='reload'){try{store.removeItem(KEY);}catch(x){}location.reload();}
- else if(a==='again'){try{store.removeItem(KEY);}catch(x){}S.answers={};S.result=null;S.index=0;S.view='intro';render();window.scrollTo(0,0);}
+ else if(a==='reload'){location.reload();}
+ else if(a==='again'){try{store.removeItem(KEY);}catch(x){}S.answers={};S.safety={age20:false,no_driving:false};S.result=null;S.index=0;S.view='intro';render();window.scrollTo(0,0);}
 });
 async function boot(){
  render();
  try{
-  if(!/^[A-Za-z0-9_-]{8,40}$/.test(PUBLIC_ID)) BOOT={ok:false,error:'QR_INVALID'};
+  if(!/^[A-Za-z0-9_-]{8,40}$/.test(PUBLIC_ID)||params.get('preview')==='1') BOOT={ok:false,error:'QR_INVALID'};
   else if(!/^https:\/\/script\.google\.com\/(?:a\/macros\/[^/]+\/|macros\/)s\/[A-Za-z0-9_-]+\/exec$/.test(EXEC_URL)) BOOT={ok:false,error:'SERVER'};
   else {
    BOOT=await call('start',{public_id:PUBLIC_ID});
-   if(BOOT?.ok===true&&Array.isArray(BOOT.data?.questions)&&BOOT.data.questions.length&&Array.isArray(BOOT.data.translated)&&BOOT.data.survey&&typeof BOOT.data.form_version==='string') D=BOOT.data;
-   else if(!BOOT||BOOT.ok) BOOT={ok:false,error:'SERVER'};
+   if(BOOT?.ok===true&&validForm(BOOT.data)) D=BOOT.data;
+   else if(BOOT?.ok!==false||typeof BOOT.error!=='string') BOOT={ok:false,error:'SERVER'};
   }
  }catch(e){BOOT={ok:false,error:'NETWORK'};}
  loading=false;
